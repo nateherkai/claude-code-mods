@@ -53,6 +53,14 @@ async function writeOwn($, ended) {
   }
 }
 
+// Puts back what the ledger held for this file before an edit that didn't happen
+async function forget($, key, before) {
+  if (before) S.files[key] = before
+  else delete S.files[key]
+  now = await $.clock.now()
+  await writeOwn($)
+}
+
 async function readOthers($) {
   const out = []
   let entries = []
@@ -221,9 +229,20 @@ export function register(on) {
       now = await $.clock.now()
     }
     // recorded before the edit runs, so a chat editing at the same moment sees it
+    const before = S.files[key]
     S.files[key] = { path: raw, at: now }
     await writeOwn($)
-    return next(e)
+    let r
+    try {
+      r = await next(e)
+    } catch (err) {
+      await forget($, key, before)
+      throw err
+    }
+    // refused or failed (old_string not found, say): the file didn't change, so
+    // other chats need not be asked about it
+    if (r && (r.deny || r.isError)) await forget($, key, before)
+    return r
   })
 
   on('command.run', { command: ['guard', 'collision-guard'] }, async ($, e) => {
