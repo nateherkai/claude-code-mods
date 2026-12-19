@@ -51,7 +51,7 @@ Then open a new chat. A mod loads when a chat starts, and `/reload-plugins` does
 Every request re-reads the whole chat. From the prompt cache that costs a tenth of the normal input price. Once the cache expires (after 5 minutes or 1 hour idle, depending on your setup), the next message writes the whole chat into the cache again at up to 2x the input price. On a 400k-token chat that one message can cost a few dollars, while keeping the cache warm costs cents.
 
 - **Line above the prompt:** `● cache warm 42m │ ctx 412k │ rewrite ≈ $3.30 │ session $5.12`. It turns yellow 5 minutes before the cache expires and shows a `keep warm` button. Your 5-hour and weekly plan limits show there too, yellow at 80% and red at 95%.
-- **`/keepwarm [hours|off]`:** keeps this chat's cache warm, 4 hours by default, with a small ping shortly before it would expire. If a ping writes to the cache instead of reading it, keep warm turns itself off and tells you.
+- **`/keepwarm [hours|off]`:** keeps this chat's cache warm, 4 hours by default, with a small ping shortly before it would expire. If a ping writes to the cache instead of reading it, keep warm turns itself off and tells you (that one ping has already paid for the rewrite). On the 5-minute cache the pings cost more than one rewrite after about 90 minutes, so the default length stops there; hours you type are kept, with a warning.
 - **Cold-send guard:** if you send a message into a chat over 150k tokens after its cache expired, it asks first: Send anyway, Compact first, or Cancel.
 - **`/board`:** every local chat in one pane, with chats waiting on you first, then working ones, then the ones whose cache cools soonest. Each row shows state, context size, cache, cost, and running agents, with a keep-warm button.
 - **Handoff:** the `handoff` button (or `/handoff`) runs the bundled `/session-handoff` skill, saves the handoff, then clears the chat and sends the handoff as the fresh chat's first prompt. A short fresh chat is far cheaper than a huge one.
@@ -113,7 +113,7 @@ When you run several chats in one project, two of them can end up changing the s
 - **Move to a worktree:** Claude moves this chat's work into a git worktree so the two chats stop touching the same files (offered when git tracks the file).
 - **Cancel:** Claude leaves the file alone and asks you how to go on.
 
-`/guard` shows what it sees, `/guard off` turns it off, and `/guard window 60` changes the 30-minute window. Each chat keeps a small list of the files it changed, and nothing is added to Claude's prompt.
+`/guard` shows what it sees, `/guard off` turns it off, and `/guard window 60` changes the 30-minute window. Each chat keeps a small list of the files it changed, and nothing is added to Claude's prompt. It watches Claude's Edit, Write and NotebookEdit calls only: a file changed through Bash (`sed -i`, a redirect, `git checkout`) or outside Claude Code isn't seen.
 
 ## Where the data lives
 

@@ -8,7 +8,7 @@
 // again at 1.25x to 2x input. A cache read also restarts the timer, so a tiny
 // ping before expiry costs a fraction of a rewrite.
 
-import { rewriteCost, requestCost, totalInput, cachedShare, priceFor } from './pricing.mjs'
+import { rewriteCost, requestCost, totalInput, cachedShare, priceFor, writeRate } from './pricing.mjs'
 import { tokens, usd, minutes, clock, clip, basename, pad } from './fmt.mjs'
 import { makeMasker } from './privacy.mjs'
 
@@ -22,7 +22,9 @@ const S = {
   cwd: '',
   label: '',
   model: '',
-  lastActivity: 0, // last main-loop request or keep-warm ping that touched the cache
+  lastActivity: 0, // when the last main-loop request or keep-warm ping that touched the cache was sent
+  lastReqModel: '', // the model that answered the last main-loop request
+  shortTtlVotes: 0, // rewrites in a row that point to the 5-minute TTL
   ctx: 0,
   window: 0,
   costUsd: 0,
@@ -343,10 +345,32 @@ async function applyRemoteCommands($) {
   if (c.keepWarm === false) stopKeepWarm($, 'stopped from the board')
 }
 
-function startKeepWarm($, hours) {
+// How long before expiry a keep-warm ping goes out
+function pingMargin() {
+  return ttlMin() >= 60 ? 8 * MIN : 90000
+}
+
+// Each ping pays one cache read. Past this long the pings add up to more than
+// the one rewrite they avoid: about 90 minutes on the 5-minute TTL, more than a
+// day on the 1-hour one.
+function breakEvenMs() {
+  const ttl = ttlMin()
+  const read = priceFor(S.model, S.ctx).read
+  if (!read) return Infinity
+  return (writeRate(S.model, ttl, S.ctx) / read) * (ttl * MIN - pingMargin())
+}
+
+// The default length stops at the break-even point; hours you typed are kept,
+// with a word when they go past it
+function startKeepWarm($, hours, typed = false) {
+  const asked = hours * 60 * MIN
+  const limit = breakEvenMs()
   S.keepWarm = true
-  S.keepWarmUntil = now + hours * 60 * MIN
-  $.ui.toast(`Keeping this cache warm until ${clock(S.keepWarmUntil)}. A ping reads the cache before it expires.`)
+  S.keepWarmUntil = now + (typed ? asked : Math.min(asked, limit))
+  const text = `Keeping this cache warm until ${clock(S.keepWarmUntil)}. A ping reads the cache before it expires.`
+  if (asked <= limit) return $.ui.toast(text)
+  const past = `On the ${ttlMin()}-minute cache, pinging longer than ${minutes(limit)} costs more than the one rewrite it avoids`
+  $.ui.toast(typed ? `${text} ${past}.` : `${text} ${past}, so it stops there.`, { timeoutMs: 10000 })
 }
 
 function stopKeepWarm($, why) {
@@ -360,8 +384,7 @@ async function keepWarmStep($) {
   if (now >= S.keepWarmUntil) return stopKeepWarm($, 'time limit reached')
   if (S.working || !S.lastActivity) return
   const ttl = ttlMin()
-  const margin = ttl >= 60 ? 8 * MIN : 90000
-  if (now - S.lastActivity < ttl * MIN - margin) return
+  if (now - S.lastActivity < ttl * MIN - pingMargin()) return
   let reply = null
   try {
     reply = await $.model.fork({ prompt: 'cache-keeper keep-alive ping. Reply with only: ok' })
@@ -393,7 +416,7 @@ function warnStep($) {
     alerted.set(hb.id, key)
     const cost = money(rewriteCost(hb.ctx, hb.model, hb.ttlMin))
     const who = hb.self ? 'This session' : `"${mask(hb.label)}"`
-    const how = hb.self ? `type /${names.keepwarm} or press 1` : `open /${names.board} to keep it warm`
+    const how = hb.self ? `type /${names.keepwarm} or press 1, or /${names.handoff} while a handoff still reads a warm cache` : `open /${names.board} to keep it warm`
     $.ui.toast(`${who}: ${tokens(hb.ctx)}-token cache goes cold in ${minutes(st.left)}. Rewriting it costs about ${cost}. ${how}.`, { timeoutMs: 15000 })
   }
   // Another session started waiting on a permission or a question
@@ -407,8 +430,40 @@ function warnStep($) {
   }
 }
 
+// A /clear, resume or /branch starts a conversation whose cache state is unknown
+function resetForNewSession($) {
+  if (S.keepWarm) stopKeepWarm($, 'the chat was cleared')
+  S.lastActivity = 0
+  S.lastReqModel = ''
+  S.ctx = 0
+  S.coldRestarts = []
+  S.pings = 0
+  S.pingUsd = 0
+  H.armed = false
+  S.label = basename(S.cwd)
+}
+
+// The process goes on under a new session id after /clear. classic.SessionStart
+// and session.end can be skipped by a plugin above this one, so the id is also
+// compared on every tick, turn and prompt.
+async function adoptSessionId($) {
+  let id = ''
+  try {
+    id = await $.session.id()
+  } catch {
+    return
+  }
+  if (!id || id === S.id) return
+  if (S.id) {
+    await $.store.delete('hb:' + S.id).catch(() => {})
+    resetForNewSession($)
+  }
+  S.id = id
+}
+
 async function tick($) {
   now = await $.clock.now()
+  await adoptSessionId($)
   await readRecording($)
   await applyRemoteCommands($)
   await keepWarmStep($)
@@ -467,26 +522,25 @@ export function register(on) {
   // /clear, /resume and /branch start from an unknown cache. The process goes
   // on under a new session id, and no session.start fires for it.
   on('classic.SessionStart', { source: ['clear', 'resume', 'fork'] }, async ($, e, next) => {
-    S.lastActivity = 0
-    S.keepWarm = false
-    H.armed = false
-    try {
-      S.id = (await $.session.id()) || S.id
-    } catch {
-      // keep the old id
-    }
-    S.label = basename(S.cwd)
+    await adoptSessionId($)
     return next(e)
   })
 
+  // A /clear or resume ends this conversation but not the process: the next
+  // id is adopted on the next tick, turn or prompt
   on('session.end', async ($, e, next) => {
     if (S.id) await $.store.delete('hb:' + S.id)
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      resetForNewSession($)
+      S.id = ''
+    }
     return next(e)
   })
 
   // The first prompt names the session on the board
   on('prompt.submit', async ($, e, next) => {
     now = await $.clock.now()
+    await adoptSessionId($)
     if (S.label === basename(S.cwd) && e.origin && e.origin.kind === 'composer' && e.text) {
       S.label = basename(S.cwd) + ' · ' + clip(e.text, 40)
     }
@@ -505,7 +559,7 @@ export function register(on) {
     let answer = 'Send anyway'
     try {
       answer = await $.ui.ask(
-        `Cache went cold ${minutes(-left)} ago. Sending now rewrites ${tokens(S.ctx)} tokens of context (about ${cost}). What should happen?`,
+        `Cache went cold ${minutes(-left)} ago. Sending now rewrites ${tokens(S.ctx)} tokens of context (about ${cost}). Compacting first reads them once too, but leaves a shorter chat. What should happen?`,
         ['Send anyway', 'Compact first, then send', 'Cancel'],
       )
     } catch {
@@ -521,12 +575,13 @@ export function register(on) {
       return next(e)
     }
     if (answer === 'Send anyway') return next(e)
-    $.ui.toast('Not sent. A fresh session with a short handoff avoids the rewrite entirely.', { timeoutMs: 8000 })
+    $.ui.toast('Not sent. Only a fresh chat avoids the rewrite: a handoff or a compaction made now still reads the cold context once.', { timeoutMs: 8000 })
     return { drop: 'Cancelled by cache-keeper before a cold cache rewrite' }
   })
 
   on('turn.start', async ($, e, next) => {
     now = await $.clock.now()
+    await adoptSessionId($)
     S.working = true
     if (e.turnId) S.turnId = e.turnId
     await heartbeat($, true)
@@ -543,27 +598,37 @@ export function register(on) {
     const total = totalInput(u)
     const written = u.cache_creation_input_tokens || 0
     const gap = S.lastActivity ? startedAt - S.lastActivity : 0
+    // A /model switch rewrites the cache whatever the TTL
+    const modelChanged = !!(u.model && S.lastReqModel && u.model !== S.lastReqModel)
+    S.lastReqModel = u.model || S.lastReqModel
     S.model = u.model || S.model
     const afterCompact = justCompacted
     justCompacted = false
     if (afterCompact) {
       // the first request after a compaction writes the new, shorter context: expected
     } else if (S.lastActivity && total > 30000 && written / total > 0.5) {
-      // A rewrite after 5-60 idle minutes means this session runs on the 5-minute TTL
-      if (!settings.ttlMin && gap > 5.5 * MIN && gap < S.ttlMin * MIN) {
-        S.ttlMin = 5
-        S.ttlSource = 'measured'
+      // A rewrite after 5-60 idle minutes points to the 5-minute TTL. Other things
+      // rewrite too (a /fast toggle leaves no trace in usage), so it takes two before
+      // the TTL changes; a hit after a long gap clears the count.
+      if (!settings.ttlMin && !modelChanged && gap > 5.5 * MIN && gap < S.ttlMin * MIN) {
+        S.shortTtlVotes += 1
+        if (S.shortTtlVotes >= 2) {
+          S.ttlMin = 5
+          S.ttlSource = 'measured'
+        }
       }
       S.coldRestarts.push({ at: now, tokens: written, usd: rewriteCost(written, S.model, ttlMin()), gapMin: Math.round(gap / MIN) })
     } else if (S.lastActivity && total > 30000 && gap > 5.5 * MIN && cachedShare(u) > 0.8) {
       // A hit after more than 5 idle minutes proves the 1-hour TTL
+      S.shortTtlVotes = 0
       if (!settings.ttlMin) {
         S.ttlMin = 60
         S.ttlSource = 'measured'
       }
     }
     S.ctx = total
-    S.lastActivity = now
+    // The cache's timer restarts when the request is read, not when the answer ends
+    S.lastActivity = startedAt
     return result
   })
 
@@ -681,8 +746,9 @@ export function register(on) {
     if (arg === 'off' || (arg === '' && S.keepWarm)) {
       stopKeepWarm($, 'turned off')
     } else {
-      const hours = Number(arg) > 0 ? Math.min(24, Number(arg)) : settings.keepWarmHours
-      startKeepWarm($, hours)
+      const typed = Number(arg) > 0
+      const hours = typed ? Math.min(24, Number(arg)) : settings.keepWarmHours
+      startKeepWarm($, hours, typed)
     }
     await heartbeat($, true)
     $.ui.invalidate('ui.render')
