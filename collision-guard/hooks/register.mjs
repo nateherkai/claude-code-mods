@@ -154,6 +154,7 @@ async function decide($, raw, key, hit) {
 
 async function statusText($) {
   now = await $.clock.now()
+  await readRecording($)
   const others = await readOthers($)
   const lines = [`Collision Guard is ${settings.on ? 'on' : 'off'}. Before an edit, it asks when another open chat changed the same file in the last ${settings.windowMin} minutes.`]
   const busy = others
